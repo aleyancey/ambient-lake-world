@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ambient Lake World</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #1a2124; color: #e8eded;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+    }
+    #canvas-container { position: fixed; inset: 0; cursor: grab; }
+    #canvas-container:active { cursor: grabbing; }
+
+    /* Minimal HUD */
+    .hud {
+      position: fixed; bottom: 20px; left: 20px; right: 20px;
+      display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+      gap: 16px; pointer-events: none; z-index: 10;
+    }
+    .panel {
+      pointer-events: auto;
+      background: rgba(18, 24, 27, 0.62);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 12px;
+      padding: 14px 18px;
+      display: flex; flex-direction: column; gap: 10px;
+      min-width: 240px;
+    }
+    .row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      font-size: 12px; letter-spacing: 0.03em; color: #c9d4d6;
+    }
+    .status-note {
+      font-size: 11px; color: #8fa3a6; letter-spacing: 0.02em; margin-top: -4px;
+    }
+    input[type="range"] {
+      width: 120px; accent-color: #7eb5b8; cursor: pointer;
+    }
+    button {
+      background: rgba(255, 255, 255, 0.1); color: #eef3f3;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 8px; padding: 7px 12px; font-size: 12px;
+      cursor: pointer; transition: background 0.2s;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.2); }
+    button.active { background: rgba(126, 181, 184, 0.35); border-color: #7eb5b8; }
+  </style>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <div class="hud">
+    <!-- Atmosphere Controls -->
+    <div class="panel">
+      <div class="row">
+        <span>Atmosphere (Fog → Teal)</span>
+        <input id="sky-mix" type="range" min="0" max="1" step="0.01" value="0" />
+      </div>
+      <div class="row">
+        <span>Fog Opacity</span>
+        <input id="fog-opacity" type="range" min="0" max="1" step="0.01" value="0.55" />
+      </div>
+      <div class="row">
+        <span>Rain Intensity</span>
+        <input id="rain-intensity" type="range" min="0" max="1" step="0.01" value="0.45" />
+      </div>
+      <div class="row">
+        <span>Auto-Drift</span>
+        <button id="toggle-drift" class="active">On</button>
+      </div>
+    </div>
+
+    <!-- Web Audio Stem Mixer -->
+    <div class="panel">
+      <div class="row">
+        <strong>Soundscape</strong>
+        <button id="audio-toggle">Unmute Audio</button>
+      </div>
+      <div id="audio-status" class="status-note">Muted · click Unmute Audio to start</div>
+      <div class="row">
+        <span>Rain</span>
+        <input data-stem="rain" type="range" min="0" max="1" step="0.01" value="0.75" />
+      </div>
+      <div class="row">
+        <span>Wind</span>
+        <input data-stem="wind" type="range" min="0" max="1" step="0.01" value="0.65" />
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

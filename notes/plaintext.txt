@@ -1,0 +1,14 @@
+ambient-lake-world/
+├── index.html
+├── src/
+│   ├── main.js
+│   └── audioEngine.js
+└── assets/
+    ├── environment/
+    │   ├── sky-dawn.webp      (your grey fog 360° panorama)
+    │   └── sky-teal.webp      (your teal/aqua 360° panorama)
+    └── audio/
+        ├── water-shore.ogg
+        ├── fog-wind.ogg
+        ├── rain.ogg
+        └── soundtrack.ogg

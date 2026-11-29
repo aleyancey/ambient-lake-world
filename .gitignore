@@ -1,0 +1,15 @@
+# macOS & Windows metadata
+.DS_Store
+**/.DS_Store
+Thumbs.db
+
+# Local environment / secrets (never commit keys or VPS credentials)
+.env
+.env.*
+
+# Editor & temp files
+.vscode/
+.idea/
+*.swp
+*.tmp
+*.log
