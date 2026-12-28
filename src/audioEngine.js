@@ -1,14 +1,15 @@
 export class AudioEngine {
-  constructor(stemUrls, initialVolumes = {}) {
+  constructor(stemUrls, initialVolumes = {}, options = {}) {
     this.stemUrls = stemUrls;
     this.ctx = null;
-    this.compressor = null;
     this.masterGain = null;
     this.stems = {};
     this.volumes = {
       rain: 0.75,
-      wind: 0.65,
       ...initialVolumes
+    };
+    this.filterFrequencies = {
+      ...(options.initialFilterFrequencies || {})
     };
     this.isPlaying = false;
     this.loaded = false;
@@ -20,21 +21,35 @@ export class AudioEngine {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AudioCtx();
 
-      // Gentle master soft-limiter prevents clipping if quiet ambient loops get makeup gain
-      this.compressor = this.ctx.createDynamicsCompressor();
-      this.compressor.threshold.setValueAtTime(-12, this.ctx.currentTime);
-      this.compressor.knee.setValueAtTime(18, this.ctx.currentTime);
-      this.compressor.ratio.setValueAtTime(4, this.ctx.currentTime);
-      this.compressor.attack.setValueAtTime(0.01, this.ctx.currentTime);
-      this.compressor.release.setValueAtTime(0.2, this.ctx.currentTime);
+      this.ctx.addEventListener('statechange', () => {
+        console.log(`[AudioEngine] AudioContext state -> ${this.ctx.state}`);
+        if (this.ctx.state === 'running' && this.loaded && !this.isPlaying) {
+          this.fadeInMaster(0.65);
+        }
+      });
 
       this.masterGain = this.ctx.createGain();
-      // Start strictly at 0.0 so starting buffer loops never clicks or pops
+      // Start at 0.0 so buffer loop startup is click-free, then ramp smoothly to 1.0 on unlock
       this.masterGain.gain.setValueAtTime(0.0, this.ctx.currentTime);
-
-      this.compressor.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
+
+      console.log(`[AudioEngine] Created AudioContext (initial state: ${this.ctx.state})`);
     }
+  }
+
+  fadeInMaster(fadeInSeconds = 0.65) {
+    if (!this.ctx || !this.masterGain) return;
+    this.isPlaying = true;
+    const now = this.ctx.currentTime;
+    const gain = this.masterGain.gain;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    gain.linearRampToValueAtTime(1.0, now + fadeInSeconds);
+
+    const rain = this.stems.rain;
+    console.log(
+      `[AudioEngine] Master active (state=${this.ctx.state}, masterGain->1.0, rainGain=${(this.volumes.rain ?? 0).toFixed(3)}, filter=${Math.round(this.filterFrequencies.rain ?? 20000)} Hz, sourceStarted=${Boolean(rain?.source)})`
+    );
   }
 
   // Compute safe makeup gain for very quiet ambient recordings (never attenuates normal files)
@@ -45,7 +60,6 @@ export class AudioEngine {
 
     for (let ch = 0; ch < audioBuffer.numberOfChannels; ch++) {
       const data = audioBuffer.getChannelData(ch);
-      // Stride by 8 samples for fast loudness estimation across the whole loop
       for (let i = 0; i < data.length; i += 8) {
         const s = Math.abs(data[i]);
         if (s > peak) peak = s;
@@ -57,13 +71,13 @@ export class AudioEngine {
     const rms = Math.sqrt(sumSq / Math.max(1, totalSamples));
     if (rms < 1e-6 || peak < 1e-6) return 1.0;
 
-    // Aim for a comfortable ambient bed around -26 dBFS RMS (0.05), keeping peaks safe
+    // Aim for a comfortable ambient bed around -26 dBFS RMS (0.05), keeping peaks below 0.95
     const targetRms = 0.05;
     if (rms >= targetRms || peak >= 0.85) return 1.0;
 
     const rmsBoost = targetRms / rms;
-    const peakCeilingBoost = 1.4 / peak;
-    return Math.max(1.0, Math.min(rmsBoost, peakCeilingBoost, 35.0));
+    const peakCeilingBoost = 0.95 / peak;
+    return Math.max(1.0, Math.min(rmsBoost, peakCeilingBoost, 25.0));
   }
 
   async init() {
@@ -74,43 +88,71 @@ export class AudioEngine {
 
     this.initPromise = Promise.all(
       Object.entries(this.stemUrls).map(async ([name, urls]) => {
-        const gainNode = this.ctx.createGain();
-        const makeupNode = this.ctx.createGain();
-        gainNode.gain.setValueAtTime(this.volumes[name] ?? 0.5, this.ctx.currentTime);
-        makeupNode.gain.setValueAtTime(1.0, this.ctx.currentTime);
+        const now = this.ctx.currentTime;
 
-        makeupNode.connect(gainNode);
-        gainNode.connect(this.compressor);
-        this.stems[name] = { gainNode, makeupNode, source: null };
+        // Clean chain: source -> makeupNode -> BiquadFilterNode -> gainNode -> masterGain -> destination
+        const makeupNode = this.ctx.createGain();
+        const filterNode = this.ctx.createBiquadFilter();
+        const gainNode = this.ctx.createGain();
+
+        makeupNode.gain.setValueAtTime(1.0, now);
+        filterNode.type = 'lowpass';
+        filterNode.Q.setValueAtTime(0.7, now);
+        filterNode.frequency.setValueAtTime(this.filterFrequencies[name] ?? 20000, now);
+        gainNode.gain.setValueAtTime(this.volumes[name] ?? 0.5, now);
+
+        makeupNode.connect(filterNode);
+        filterNode.connect(gainNode);
+        gainNode.connect(this.masterGain);
+
+        this.stems[name] = {
+          makeupNode,
+          filterNode,
+          gainNode,
+          source: null,
+          loaded: false
+        };
 
         const candidates = Array.isArray(urls) ? urls : [urls];
         let loadedBuffer = null;
+        let loadedUrl = null;
 
         for (const url of candidates) {
           try {
             const res = await fetch(url);
-            if (!res.ok) continue;
+            if (!res.ok) {
+              console.warn(`[AudioEngine] HTTP ${res.status} fetching "${url}" for stem "${name}"`);
+              continue;
+            }
             const arrayBuffer = await res.arrayBuffer();
             loadedBuffer = await this.ctx.decodeAudioData(arrayBuffer);
+            loadedUrl = url;
             break;
           } catch (err) {
-            console.warn(`Could not decode audio candidate "${url}" for stem "${name}":`, err);
+            console.error(`[AudioEngine] Failed to load/decode "${url}" for stem "${name}":`, err);
           }
         }
 
         if (loadedBuffer) {
+          const t = this.ctx.currentTime;
           const makeup = this.computeMakeupGain(loadedBuffer);
-          makeupNode.gain.setValueAtTime(makeup, this.ctx.currentTime);
+          makeupNode.gain.setValueAtTime(makeup, t);
+          // Re-apply latest target volume & filter cutoff in case slider moved while decoding
+          gainNode.gain.setValueAtTime(this.volumes[name] ?? 0.5, t);
+          filterNode.frequency.setValueAtTime(this.filterFrequencies[name] ?? 20000, t);
 
           const source = this.ctx.createBufferSource();
           source.buffer = loadedBuffer;
           source.loop = true;
           source.connect(makeupNode);
           source.start(0);
+
           this.stems[name].source = source;
-          console.info(`Loaded audio stem "${name}" (${loadedBuffer.duration.toFixed(1)}s, makeup ${makeup.toFixed(1)}x).`);
-        } else {
-          console.info(`Audio stem "${name}" skipped until ${candidates[0]} is added.`);
+          this.stems[name].loaded = true;
+
+          console.log(
+            `[AudioEngine] Decoded & started "${name}" from ${loadedUrl} (${loadedBuffer.duration.toFixed(1)}s, ${loadedBuffer.numberOfChannels}ch ${loadedBuffer.sampleRate}Hz, makeup=${makeup.toFixed(2)}x, gain=${(this.volumes[name] ?? 0).toFixed(3)}, filter=${Math.round(this.filterFrequencies[name] ?? 20000)} Hz)`
+          );
         }
       })
     ).then(() => {
@@ -122,35 +164,33 @@ export class AudioEngine {
 
   getLoadedStems() {
     return Object.entries(this.stems)
-      .filter(([, stem]) => Boolean(stem.source))
+      .filter(([, stem]) => Boolean(stem.loaded || stem.source))
       .map(([name]) => name);
   }
 
-  async toggle() {
-    // Create & unlock AudioContext synchronously within the click gesture
+  async unlock(fadeInSeconds = 0.65) {
+    // Always create & attempt resume synchronously inside every user gesture until truly running
     this.ensureContext();
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
+    if (this.ctx.state !== 'running') {
+      try {
+        await this.ctx.resume();
+      } catch (err) {
+        console.warn('[AudioEngine] AudioContext.resume() waiting for gesture:', err);
+      }
     }
+
     if (!this.loaded) {
       await this.init();
     }
 
-    this.isPlaying = !this.isPlaying;
-    const now = this.ctx.currentTime;
-    const gain = this.masterGain.gain;
-
-    // Anchor the current gain before ramping to guarantee zero click/pop
-    gain.cancelScheduledValues(now);
-    gain.setValueAtTime(gain.value, now);
-
-    if (this.isPlaying) {
-      gain.linearRampToValueAtTime(1.0, now + 1.5);
-    } else {
-      gain.linearRampToValueAtTime(0.0, now + 0.35);
+    if (this.ctx.state === 'running' && this.loaded) {
+      if (!this.isPlaying) {
+        this.fadeInMaster(fadeInSeconds);
+      }
+      return true;
     }
 
-    return this.isPlaying;
+    return false;
   }
 
   setStemVolume(name, value, rampSeconds = 0.15) {
@@ -162,6 +202,19 @@ export class AudioEngine {
       gain.cancelScheduledValues(now);
       gain.setValueAtTime(gain.value, now);
       gain.linearRampToValueAtTime(value, now + rampSeconds);
+    }
+  }
+
+  setStemFilterFrequency(name, freqHz, rampSeconds = 0.22) {
+    const clamped = Math.max(40, Math.min(20000, freqHz));
+    this.filterFrequencies[name] = clamped;
+    const stem = this.stems[name];
+    if (stem?.filterNode && this.ctx) {
+      const now = this.ctx.currentTime;
+      const freq = stem.filterNode.frequency;
+      freq.cancelScheduledValues(now);
+      freq.setValueAtTime(Math.max(40, freq.value), now);
+      freq.exponentialRampToValueAtTime(clamped, now + rampSeconds);
     }
   }
 }
