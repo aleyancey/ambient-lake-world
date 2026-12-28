@@ -1,6 +1,15 @@
 import * as THREE from 'three';
 import { AudioEngine } from './audioEngine.js?v=4';
 
+// Align Teal panorama island & horizon directly on top of Golden Hour (nudge in tiny increments if needed)
+// +offsetX shifts Teal right, +offsetY shifts Teal up; scaleX/scaleY adjust width & height independently around the island
+const TEAL_ALIGN = {
+  offsetX: -0.023,
+  offsetY: -0.006,
+  scaleX: 1.28,
+  scaleY: 1.15
+};
+
 const container = document.getElementById('canvas-container');
 const scene = new THREE.Scene();
 
@@ -65,10 +74,11 @@ const rippleUniformArray = Array.from({ length: MAX_RIPPLES }, () => new THREE.V
 
 const uniforms = {
   uTexGolden: { value: makeFallbackTexture('#cfa268', '#5c462c') },
-  uTexDawn: { value: makeFallbackTexture('#9ea8ab', '#4c585c') },
   uTexTeal: { value: makeFallbackTexture('#548a8c', '#29484a') },
   uDepthMap: { value: makeNeutralDepthTexture() },
-  uMix: { value: 0.0 }, // 0.0 = Golden Hour, 0.5 = Foggy Dawn, 1.0 = Teal Midday
+  uMix: { value: 0.0 }, // 0.0 = Golden Hour, 1.0 = Teal
+  uTealScale: { value: new THREE.Vector2(TEAL_ALIGN.scaleX, TEAL_ALIGN.scaleY) },
+  uTealOffset: { value: new THREE.Vector2(TEAL_ALIGN.offsetX, TEAL_ALIGN.offsetY) },
   uDepthStrength: { value: 6.5 }, // Subtle 2.5D parallax depth range (in meters)
   uCursor: { value: sharedCursor },
   uResolution: { value: sharedResolution },
@@ -91,6 +101,12 @@ const loadColorTex = (url, targetKey) => {
       tex.minFilter = THREE.LinearFilter;
       tex.magFilter = THREE.LinearFilter;
       uniforms[targetKey].value = tex;
+      const img = tex.image;
+      if (img) {
+        console.log(
+          `[Panorama] Loaded ${targetKey} (${url}): ${img.naturalWidth || img.width}x${img.naturalHeight || img.height}`
+        );
+      }
     },
     undefined,
     () => console.info(`Using fallback gradient until ${url} is added.`)
@@ -98,7 +114,6 @@ const loadColorTex = (url, targetKey) => {
 };
 
 loadColorTex('./assets/environment/goldenhr-sky.png', 'uTexGolden');
-loadColorTex('./assets/environment/lake_pano-2a_base.png', 'uTexDawn');
 loadColorTex('./assets/environment/lake_teal_midday_sky-1.png', 'uTexTeal');
 
 // Load Stage 2 grayscale depth map
@@ -150,9 +165,10 @@ const skyMat = new THREE.ShaderMaterial({
   `,
   fragmentShader: `
     uniform sampler2D uTexGolden;
-    uniform sampler2D uTexDawn;
     uniform sampler2D uTexTeal;
     uniform float uMix;
+    uniform vec2 uTealScale;
+    uniform vec2 uTealOffset;
     uniform vec2 uCursor;
     uniform vec2 uResolution;
     uniform float uTime;
@@ -194,6 +210,27 @@ const skyMat = new THREE.ShaderMaterial({
       vec4 colA = texture2D(tex, vec2(uA, uv.y));
       vec4 colB = texture2D(tex, vec2(uB, uv.y));
       return mix(colB, colA, t);
+    }
+
+    // Aligns the Teal panorama's island silhouette & horizon directly onto Golden Hour's focal point
+    // while keeping the 360° back antipode seamless with zero tear
+    vec2 alignTealUv(vec2 uv, vec2 scaleVec, vec2 offsetVec) {
+      vec2 pivot = vec2(0.431, 0.477); // Golden Hour island center
+      vec2 rel = uv - pivot;
+      rel.x -= floor(rel.x + 0.5);
+
+      float invScaleX = 1.0 / max(scaleVec.x, 0.25);
+      float invScaleY = 1.0 / max(scaleVec.y, 0.25);
+
+      // Exact uniform horizontal scale across the front panorama; smoothly returns to ±0.5 at the back
+      float edgeW = smoothstep(0.22, 0.50, abs(rel.x));
+      float scaledX = mix(rel.x * invScaleX, sign(rel.x) * 0.5, edgeW * edgeW);
+      float scaledY = rel.y * invScaleY;
+
+      vec2 outUv;
+      outUv.x = fract(pivot.x + scaledX - offsetVec.x);
+      outUv.y = clamp(pivot.y + scaledY - offsetVec.y, 0.002, 0.998);
+      return outUv;
     }
 
     void main() {
@@ -313,16 +350,16 @@ const skyMat = new THREE.ShaderMaterial({
         waterSheen = (w1 * 0.40 + w3 * 0.35 + w5 * 0.25) * 0.014 * waveAmp;
       }
 
-      vec4 golden = sampleSeamlessPano(uTexGolden, sampleUv);
-      vec4 dawn = sampleSeamlessPano(uTexDawn, sampleUv);
-      vec4 teal = sampleSeamlessPano(uTexTeal, sampleUv);
+      vec2 tealUv = alignTealUv(sampleUv, uTealScale, uTealOffset);
 
-      // Continuous opacity crossfade: 0.0 Golden Hour -> 0.5 Foggy Dawn -> 1.0 Teal Midday
-      float t1 = clamp(uMix * 2.0, 0.0, 1.0);
-      float t2 = clamp((uMix - 0.5) * 2.0, 0.0, 1.0);
+      vec4 golden = sampleSeamlessPano(uTexGolden, sampleUv);
+      vec4 teal = sampleSeamlessPano(uTexTeal, tealUv);
+
+      // Direct, smooth 2-image crossfade: 0.0 Golden Hour -> 1.0 Teal
+      float mixT = smoothstep(0.0, 1.0, clamp(uMix, 0.0, 1.0));
 
       // Very subtle, hue-preserving brightness shimmer along the natural rainbow arc
-      float goldenWeight = 1.0 - t1;
+      float goldenWeight = 1.0 - mixT;
       if (goldenWeight > 0.001) {
         float uTex = fract(sampleUv.x) * (1.0 - SEAM_BLEND);
         float dyH = abs(sampleUv.y - 0.482);
@@ -357,7 +394,7 @@ const skyMat = new THREE.ShaderMaterial({
         }
       }
 
-      vec4 skyColor = mix(mix(golden, dawn, t1), teal, t2);
+      vec4 skyColor = mix(golden, teal, mixT);
 
       // Subtle mouse-reactive atmospheric light shift & gentle floating vignette
       vec2 screenUv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
@@ -367,9 +404,8 @@ const skyMat = new THREE.ShaderMaterial({
       float cursorGlow = exp(-dot(d, d) * 3.0);
 
       vec3 goldenGlow = vec3(1.00, 0.80, 0.48);
-      vec3 dawnGlow = vec3(0.95, 0.84, 0.94);
       vec3 tealGlow = vec3(0.66, 0.96, 0.90);
-      vec3 glowTint = mix(mix(goldenGlow, dawnGlow, t1), tealGlow, t2);
+      vec3 glowTint = mix(goldenGlow, tealGlow, mixT);
 
       vec2 vigCenter = mix(vec2(0.5), uCursor, 0.22);
       vec2 vd = screenUv - vigCenter;
@@ -434,14 +470,12 @@ const fogMat = new THREE.ShaderMaterial({
       float lum = dot(fogSample, vec3(0.299, 0.587, 0.114));
       float density = smoothstep(0.04, 0.65, lum);
 
-      // Tint fog smoothly to match the active sky: warm golden -> neutral dawn -> cool teal mist
+      // Direct 2-stop fog tint: warm Golden Hour mist -> cool Teal mist (no midpoint bump)
       vec3 goldenMist = vec3(0.95, 0.72, 0.42);
-      vec3 dawnMist = vec3(0.84, 0.89, 0.92);
       vec3 tealMist = vec3(0.72, 0.92, 0.90);
 
-      float t1 = clamp(uAtmosphere * 2.0, 0.0, 1.0);
-      float t2 = clamp((uAtmosphere - 0.5) * 2.0, 0.0, 1.0);
-      vec3 mistColor = mix(mix(goldenMist, dawnMist, t1), tealMist, t2);
+      float mixT = smoothstep(0.0, 1.0, clamp(uAtmosphere, 0.0, 1.0));
+      vec3 mistColor = mix(goldenMist, tealMist, mixT);
 
       // Soft colored light glow drifting with the mouse cursor, catching the mist
       vec2 screenUv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
@@ -451,9 +485,8 @@ const fogMat = new THREE.ShaderMaterial({
       float cursorGlow = exp(-dot(d, d) * 4.2);
 
       vec3 goldenGlow = vec3(1.00, 0.78, 0.48);
-      vec3 dawnGlow = vec3(0.96, 0.78, 0.92);
       vec3 tealGlow = vec3(0.68, 0.98, 0.90);
-      vec3 glowTint = mix(mix(goldenGlow, dawnGlow, t1), tealGlow, t2);
+      vec3 glowTint = mix(goldenGlow, tealGlow, mixT);
 
       vec3 litMist = mix(mistColor, mistColor * 1.15 + glowTint * 0.22, cursorGlow * 0.6);
       float alpha = clamp(density * uOpacity * (1.0 + cursorGlow * 0.24), 0.0, 1.0);
@@ -569,12 +602,10 @@ const moteMat = new THREE.ShaderMaterial({
       float edge = smoothstep(0.25, 0.0, r2);
       float soft = edge * edge * exp(-r2 * 4.2);
 
-      float t1 = clamp(uAtmosphere * 2.0, 0.0, 1.0);
-      float t2 = clamp((uAtmosphere - 0.5) * 2.0, 0.0, 1.0);
+      float mixT = smoothstep(0.0, 1.0, clamp(uAtmosphere, 0.0, 1.0));
       vec3 goldenMote = vec3(0.95, 0.78, 0.52);
-      vec3 dawnMote = vec3(0.84, 0.89, 0.92);
       vec3 tealMote = vec3(0.70, 0.91, 0.89);
-      vec3 moteColor = mix(mix(goldenMote, dawnMote, t1), tealMote, t2);
+      vec3 moteColor = mix(goldenMote, tealMote, mixT);
 
       // Subtly catch the cursor's soft atmospheric glow when nearby
       vec2 screenUv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
@@ -761,12 +792,10 @@ const rainStreakMat = new THREE.ShaderMaterial({
     uniform float uAtmosphere;
     varying float vAlpha;
     void main() {
-      float t1 = clamp(uAtmosphere * 2.0, 0.0, 1.0);
-      float t2 = clamp((uAtmosphere - 0.5) * 2.0, 0.0, 1.0);
+      float mixT = smoothstep(0.0, 1.0, clamp(uAtmosphere, 0.0, 1.0));
       vec3 goldenRain = vec3(0.98, 0.88, 0.72);
-      vec3 dawnRain = vec3(0.88, 0.93, 0.96);
       vec3 tealRain = vec3(0.76, 0.96, 0.94);
-      vec3 col = mix(mix(goldenRain, dawnRain, t1), tealRain, t2);
+      vec3 col = mix(goldenRain, tealRain, mixT);
       gl_FragColor = vec4(col, vAlpha * uOpacity);
       #include <colorspace_fragment>
     }
