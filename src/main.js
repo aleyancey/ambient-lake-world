@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { AudioEngine } from './audioEngine.js?v=4';
+import { AudioEngine } from './audioEngine.js?v=5';
 
 // Align Teal panorama island & horizon directly on top of Golden Hour (nudge in tiny increments if needed)
 // +offsetX shifts Teal right, +offsetY shifts Teal up; scaleX/scaleY adjust width & height independently around the island
@@ -1029,10 +1029,65 @@ function rainIntensityToGain(intensity) {
   return Math.pow(t, 0.9);
 }
 
-// Web Audio Frequency-Reactive Lake Water/Rain Setup (auto-unlocks seamlessly on first page interaction)
+// Web Audio Frequency-Reactive Lake Water/Rain Setup
+const audioPromptBtn = document.getElementById('audio-prompt');
+const audioPromptLabel = document.getElementById('audio-prompt-label');
+const audioToggleBtn = document.getElementById('toggle-audio');
+
+let gestureListenersAttached = false;
+
+function syncAudioUi(state) {
+  if (audioToggleBtn) {
+    if (state.isActive) {
+      audioToggleBtn.textContent = 'On';
+      audioToggleBtn.classList.add('active');
+      audioToggleBtn.setAttribute('aria-pressed', 'true');
+    } else if (state.userMuted) {
+      audioToggleBtn.textContent = 'Muted';
+      audioToggleBtn.classList.remove('active');
+      audioToggleBtn.setAttribute('aria-pressed', 'false');
+    } else if (state.isLoading) {
+      audioToggleBtn.textContent = 'Starting…';
+      audioToggleBtn.classList.remove('active');
+      audioToggleBtn.setAttribute('aria-pressed', 'false');
+    } else {
+      const wasStarted = state.contextState !== 'uninitialized';
+      audioToggleBtn.textContent = wasStarted ? 'Tap to resume' : 'Tap to enable';
+      audioToggleBtn.classList.remove('active');
+      audioToggleBtn.setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  if (audioPromptBtn && audioPromptLabel) {
+    const shouldHidePrompt = state.isActive || state.userMuted;
+    audioPromptBtn.classList.toggle('is-hidden', shouldHidePrompt);
+    audioPromptBtn.setAttribute('aria-hidden', String(shouldHidePrompt));
+    audioPromptBtn.tabIndex = shouldHidePrompt ? -1 : 0;
+    if (!shouldHidePrompt) {
+      if (state.isLoading) {
+        audioPromptLabel.textContent = 'Starting sound…';
+      } else if (state.contextState !== 'uninitialized') {
+        audioPromptLabel.textContent = 'Tap anywhere to resume sound';
+      } else {
+        audioPromptLabel.textContent = 'Tap anywhere to enable sound';
+      }
+    }
+  }
+
+  // Re-arm gesture unlock if mobile OS (e.g. iOS Safari) suspends or interrupts AudioContext
+  if (!state.userMuted && (!state.isRunning || !state.loaded)) {
+    attachAudioUnlockListeners();
+  } else if (state.isRunning && state.loaded) {
+    detachAudioUnlockListeners();
+  }
+}
+
 const audio = new AudioEngine(
   {
-    rain: './assets/environment/audio/lake_stage4_shore_water_loop_00001.flac'
+    rain: [
+      './assets/environment/audio/lake_stage4_shore_water_loop_00001.flac',
+      './assets/environment/audio/lake_stage4_shore_water_loop_00001.m4a'
+    ]
   },
   {
     rain: rainIntensityToGain(rainIntensity)
@@ -1040,31 +1095,94 @@ const audio = new AudioEngine(
   {
     initialFilterFrequencies: {
       rain: rainIntensityToCutoffHz(rainIntensity)
-    }
+    },
+    onStateChange: syncAudioUi
   }
 );
 
-let audioUnlocked = false;
-function unlockAudioOnGesture() {
-  if (audioUnlocked && audio.ctx?.state === 'running') return;
-  audio.unlock(0.65).then((ok) => {
-    if (ok && audio.ctx?.state === 'running' && audio.loaded) {
-      audioUnlocked = true;
-      window.removeEventListener('pointerdown', unlockAudioOnGesture, true);
-      window.removeEventListener('click', unlockAudioOnGesture, true);
-      window.removeEventListener('keydown', unlockAudioOnGesture, true);
-      window.removeEventListener('input', unlockAudioOnGesture, true);
-    }
-  });
+function unlockAudioOnGesture(e) {
+  if (audio.userMuted) return;
+  if (e?.target instanceof Element && e.target.closest('#toggle-audio, #audio-prompt')) return;
+
+  // Calls AudioContext creation, 1-sample silent buffer, and resume() synchronously
+  // inside this direct touchend / click / keydown handler before any await or fetch().
+  audio.unlock(0.65);
+
   if (rainMesh.visible && rainVideo.paused) {
     rainVideo.play().catch(() => {});
   }
 }
 
-window.addEventListener('pointerdown', unlockAudioOnGesture, true);
-window.addEventListener('click', unlockAudioOnGesture, true);
-window.addEventListener('keydown', unlockAudioOnGesture, true);
-window.addEventListener('input', unlockAudioOnGesture, true);
+function attachAudioUnlockListeners() {
+  if (gestureListenersAttached) return;
+  gestureListenersAttached = true;
+  window.addEventListener('touchend', unlockAudioOnGesture, true);
+  window.addEventListener('click', unlockAudioOnGesture, true);
+  window.addEventListener('keydown', unlockAudioOnGesture, true);
+}
+
+function detachAudioUnlockListeners() {
+  if (!gestureListenersAttached) return;
+  gestureListenersAttached = false;
+  window.removeEventListener('touchend', unlockAudioOnGesture, true);
+  window.removeEventListener('click', unlockAudioOnGesture, true);
+  window.removeEventListener('keydown', unlockAudioOnGesture, true);
+}
+
+attachAudioUnlockListeners();
+syncAudioUi(audio.getState());
+
+// Clean tap/click binder for touchscreen buttons: triggers synchronously on touchend
+// without 300ms delay or double-firing from the follow-up synthetic click.
+function bindTouchAndClick(el, handler) {
+  if (!el) return;
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let lastTouchHandledAt = 0;
+
+  el.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length === 1) {
+        touchStartX = e.touches[0].clientX;
+        touchStartY = e.touches[0].clientY;
+      }
+    },
+    { passive: true }
+  );
+
+  el.addEventListener('touchend', (e) => {
+    const touch = e.changedTouches && e.changedTouches[0];
+    if (touch) {
+      const dx = touch.clientX - touchStartX;
+      const dy = touch.clientY - touchStartY;
+      if (dx * dx + dy * dy > 24 * 24) return;
+    }
+    if (e.cancelable) e.preventDefault();
+    lastTouchHandledAt = performance.now();
+    handler(e);
+  });
+
+  el.addEventListener('click', (e) => {
+    if (performance.now() - lastTouchHandledAt < 500) return;
+    handler(e);
+  });
+}
+
+bindTouchAndClick(audioPromptBtn, () => {
+  audio.userMuted = false;
+  audio.unlock(0.65);
+  if (rainMesh.visible && rainVideo.paused) {
+    rainVideo.play().catch(() => {});
+  }
+});
+
+bindTouchAndClick(audioToggleBtn, () => {
+  audio.toggle(0.45, 0.25);
+  if (rainMesh.visible && rainVideo.paused) {
+    rainVideo.play().catch(() => {});
+  }
+});
 
 function syncRainAudio(rampSeconds = 0.22) {
   const cutoffHz = rainIntensityToCutoffHz(rainIntensity);
@@ -1077,19 +1195,18 @@ function syncRainAudio(rampSeconds = 0.22) {
 }
 
 const rainIntensitySlider = document.getElementById('rain-intensity');
-rainIntensitySlider.addEventListener('pointerdown', unlockAudioOnGesture);
+rainIntensitySlider.addEventListener('touchend', unlockAudioOnGesture);
 rainIntensitySlider.addEventListener('click', unlockAudioOnGesture);
 rainIntensitySlider.addEventListener('input', (e) => {
   const val = parseFloat(e.target.value);
   updateRainLayer(val);
-  unlockAudioOnGesture();
   syncRainAudio(0.22);
   // Immediately update ripple timing when Rain Intensity changes (0 -> stops spawning, >0 -> wakes up cleanly)
   nextRippleCooldown = val <= 0.005 ? Infinity : Math.min(nextRippleCooldown, scheduleNextRippleInterval(val));
 });
 
 const driftBtn = document.getElementById('toggle-drift');
-driftBtn.addEventListener('click', () => {
+bindTouchAndClick(driftBtn, () => {
   autoDrift = !autoDrift;
   driftBtn.textContent = autoDrift ? 'On' : 'Off';
   driftBtn.classList.toggle('active', autoDrift);

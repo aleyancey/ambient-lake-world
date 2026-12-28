@@ -11,21 +11,58 @@ export class AudioEngine {
     this.filterFrequencies = {
       ...(options.initialFilterFrequencies || {})
     };
+    this.onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
     this.isPlaying = false;
+    this.userMuted = false;
     this.loaded = false;
+    this.isLoading = false;
+    this.silentBufferUnlocked = false;
     this.initPromise = null;
+  }
+
+  getState() {
+    const contextState = this.ctx ? this.ctx.state : 'uninitialized';
+    const isRunning = contextState === 'running';
+    const isActive = Boolean(isRunning && this.isPlaying && !this.userMuted);
+    return {
+      contextState,
+      isRunning,
+      isPlaying: this.isPlaying,
+      userMuted: this.userMuted,
+      loaded: this.loaded,
+      isLoading: this.isLoading,
+      isActive
+    };
+  }
+
+  notifyStateChange() {
+    if (this.onStateChange) {
+      this.onStateChange(this.getState());
+    }
   }
 
   ensureContext() {
     if (!this.ctx) {
+      // Allow Web Audio playback even when iOS hardware Silent switch is toggled (Safari 16.4+)
+      try {
+        if (typeof navigator !== 'undefined' && 'audioSession' in navigator && navigator.audioSession) {
+          navigator.audioSession.type = 'playback';
+        }
+      } catch {
+        // Ignore on browsers that don't support setting audioSession.type
+      }
+
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AudioCtx();
 
       this.ctx.addEventListener('statechange', () => {
         console.log(`[AudioEngine] AudioContext state -> ${this.ctx.state}`);
-        if (this.ctx.state === 'running' && this.loaded && !this.isPlaying) {
+        if (this.ctx.state === 'running' && this.loaded && !this.isPlaying && !this.userMuted) {
           this.fadeInMaster(0.65);
+        } else if (this.ctx.state !== 'running' && this.isPlaying) {
+          this.isPlaying = false;
         }
+        this.notifyStateChange();
       });
 
       this.masterGain = this.ctx.createGain();
@@ -35,6 +72,54 @@ export class AudioEngine {
 
       console.log(`[AudioEngine] Created AudioContext (initial state: ${this.ctx.state})`);
     }
+  }
+
+  /**
+   * Plays a 1-sample silent buffer synchronously inside a user gesture to satisfy
+   * iOS Safari's Web Audio hardware unlock requirement.
+   */
+  playSilentUnlockBuffer() {
+    if (!this.ctx || this.silentBufferUnlocked) return;
+    try {
+      const sampleRate = this.ctx.sampleRate || 22050;
+      const silentBuffer = this.ctx.createBuffer(1, 1, sampleRate);
+      const source = this.ctx.createBufferSource();
+      source.buffer = silentBuffer;
+      source.connect(this.ctx.destination);
+      source.onended = () => {
+        try {
+          source.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+        if (this.ctx && this.ctx.state === 'running') {
+          this.silentBufferUnlocked = true;
+        }
+      };
+      source.start(0);
+    } catch (err) {
+      console.warn('[AudioEngine] 1-sample silent buffer unlock failed:', err);
+    }
+  }
+
+  /**
+   * Synchronously creates/resumes the AudioContext and triggers the iOS 1-sample silent
+   * buffer unlock. Must be called directly inside a user gesture (touchend / click)
+   * before any async/await, fetch(), or setTimeout calls.
+   */
+  unlockSync() {
+    this.ensureContext();
+    this.playSilentUnlockBuffer();
+
+    let resumePromise = null;
+    if (this.ctx.state !== 'running') {
+      try {
+        resumePromise = this.ctx.resume();
+      } catch (err) {
+        console.warn('[AudioEngine] AudioContext.resume() threw synchronously:', err);
+      }
+    }
+    return resumePromise;
   }
 
   fadeInMaster(fadeInSeconds = 0.65) {
@@ -50,6 +135,45 @@ export class AudioEngine {
     console.log(
       `[AudioEngine] Master active (state=${this.ctx.state}, masterGain->1.0, rainGain=${(this.volumes.rain ?? 0).toFixed(3)}, filter=${Math.round(this.filterFrequencies.rain ?? 20000)} Hz, sourceStarted=${Boolean(rain?.source)})`
     );
+    this.notifyStateChange();
+  }
+
+  fadeOutMaster(fadeOutSeconds = 0.25) {
+    if (!this.ctx || !this.masterGain) return;
+    this.isPlaying = false;
+    const now = this.ctx.currentTime;
+    const gain = this.masterGain.gain;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    gain.linearRampToValueAtTime(0.0, now + fadeOutSeconds);
+    this.notifyStateChange();
+  }
+
+  // Wrapper supporting both Promise-returning and callback-only decodeAudioData (WebKit/Safari safe)
+  decodeAudio(arrayBuffer) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onSuccess = (decoded) => {
+        if (!settled) {
+          settled = true;
+          resolve(decoded);
+        }
+      };
+      const onError = (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err || new Error('decodeAudioData failed'));
+        }
+      };
+      try {
+        const maybePromise = this.ctx.decodeAudioData(arrayBuffer, onSuccess, onError);
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(onSuccess, onError);
+        }
+      } catch (err) {
+        onError(err);
+      }
+    });
   }
 
   // Compute safe makeup gain for very quiet ambient recordings (never attenuates normal files)
@@ -85,33 +209,41 @@ export class AudioEngine {
     if (this.initPromise) return this.initPromise;
 
     this.ensureContext();
+    this.isLoading = true;
+    this.notifyStateChange();
 
     this.initPromise = Promise.all(
       Object.entries(this.stemUrls).map(async ([name, urls]) => {
-        const now = this.ctx.currentTime;
+        let stem = this.stems[name];
+        if (!stem) {
+          const now = this.ctx.currentTime;
 
-        // Clean chain: source -> makeupNode -> BiquadFilterNode -> gainNode -> masterGain -> destination
-        const makeupNode = this.ctx.createGain();
-        const filterNode = this.ctx.createBiquadFilter();
-        const gainNode = this.ctx.createGain();
+          // Clean chain: source -> makeupNode -> BiquadFilterNode -> gainNode -> masterGain -> destination
+          const makeupNode = this.ctx.createGain();
+          const filterNode = this.ctx.createBiquadFilter();
+          const gainNode = this.ctx.createGain();
 
-        makeupNode.gain.setValueAtTime(1.0, now);
-        filterNode.type = 'lowpass';
-        filterNode.Q.setValueAtTime(0.7, now);
-        filterNode.frequency.setValueAtTime(this.filterFrequencies[name] ?? 20000, now);
-        gainNode.gain.setValueAtTime(this.volumes[name] ?? 0.5, now);
+          makeupNode.gain.setValueAtTime(1.0, now);
+          filterNode.type = 'lowpass';
+          filterNode.Q.setValueAtTime(0.7, now);
+          filterNode.frequency.setValueAtTime(this.filterFrequencies[name] ?? 20000, now);
+          gainNode.gain.setValueAtTime(this.volumes[name] ?? 0.5, now);
 
-        makeupNode.connect(filterNode);
-        filterNode.connect(gainNode);
-        gainNode.connect(this.masterGain);
+          makeupNode.connect(filterNode);
+          filterNode.connect(gainNode);
+          gainNode.connect(this.masterGain);
 
-        this.stems[name] = {
-          makeupNode,
-          filterNode,
-          gainNode,
-          source: null,
-          loaded: false
-        };
+          stem = {
+            makeupNode,
+            filterNode,
+            gainNode,
+            source: null,
+            loaded: false
+          };
+          this.stems[name] = stem;
+        }
+
+        if (stem.loaded) return;
 
         const candidates = Array.isArray(urls) ? urls : [urls];
         let loadedBuffer = null;
@@ -125,38 +257,45 @@ export class AudioEngine {
               continue;
             }
             const arrayBuffer = await res.arrayBuffer();
-            loadedBuffer = await this.ctx.decodeAudioData(arrayBuffer);
+            loadedBuffer = await this.decodeAudio(arrayBuffer);
             loadedUrl = url;
             break;
           } catch (err) {
-            console.error(`[AudioEngine] Failed to load/decode "${url}" for stem "${name}":`, err);
+            console.warn(`[AudioEngine] Failed to load/decode "${url}" for stem "${name}":`, err);
           }
         }
 
         if (loadedBuffer) {
           const t = this.ctx.currentTime;
           const makeup = this.computeMakeupGain(loadedBuffer);
-          makeupNode.gain.setValueAtTime(makeup, t);
+          stem.makeupNode.gain.setValueAtTime(makeup, t);
           // Re-apply latest target volume & filter cutoff in case slider moved while decoding
-          gainNode.gain.setValueAtTime(this.volumes[name] ?? 0.5, t);
-          filterNode.frequency.setValueAtTime(this.filterFrequencies[name] ?? 20000, t);
+          stem.gainNode.gain.setValueAtTime(this.volumes[name] ?? 0.5, t);
+          stem.filterNode.frequency.setValueAtTime(this.filterFrequencies[name] ?? 20000, t);
 
           const source = this.ctx.createBufferSource();
           source.buffer = loadedBuffer;
           source.loop = true;
-          source.connect(makeupNode);
+          source.connect(stem.makeupNode);
           source.start(0);
 
-          this.stems[name].source = source;
-          this.stems[name].loaded = true;
+          stem.source = source;
+          stem.loaded = true;
 
           console.log(
             `[AudioEngine] Decoded & started "${name}" from ${loadedUrl} (${loadedBuffer.duration.toFixed(1)}s, ${loadedBuffer.numberOfChannels}ch ${loadedBuffer.sampleRate}Hz, makeup=${makeup.toFixed(2)}x, gain=${(this.volumes[name] ?? 0).toFixed(3)}, filter=${Math.round(this.filterFrequencies[name] ?? 20000)} Hz)`
           );
         }
       })
-    ).then(() => {
-      this.loaded = true;
+    ).finally(() => {
+      this.isLoading = false;
+      if (this.getLoadedStems().length > 0) {
+        this.loaded = true;
+      } else {
+        // Allow retry on next user gesture if fetch/decode failed transiently
+        this.initPromise = null;
+      }
+      this.notifyStateChange();
     });
 
     return this.initPromise;
@@ -169,27 +308,70 @@ export class AudioEngine {
   }
 
   async unlock(fadeInSeconds = 0.65) {
-    // Always create & attempt resume synchronously inside every user gesture until truly running
-    this.ensureContext();
-    if (this.ctx.state !== 'running') {
+    // Run AudioContext creation, 1-sample silent unlock, and resume() synchronously
+    // inside the direct user gesture before any await or fetch().
+    const resumePromise = this.unlockSync();
+    const loadPromise = this.loaded ? null : this.init();
+
+    if (resumePromise) {
       try {
-        await this.ctx.resume();
+        await resumePromise;
       } catch (err) {
         console.warn('[AudioEngine] AudioContext.resume() waiting for gesture:', err);
       }
     }
 
-    if (!this.loaded) {
-      await this.init();
+    if (loadPromise) {
+      await loadPromise;
     }
 
     if (this.ctx.state === 'running' && this.loaded) {
+      if (!this.userMuted && !this.isPlaying) {
+        this.fadeInMaster(fadeInSeconds);
+      } else {
+        this.notifyStateChange();
+      }
+      return !this.userMuted;
+    }
+
+    this.notifyStateChange();
+    return false;
+  }
+
+  async toggle(fadeInSeconds = 0.45, fadeOutSeconds = 0.25) {
+    // Always perform synchronous unlock inside the gesture before any await/fetch
+    const resumePromise = this.unlockSync();
+
+    if (this.ctx.state === 'running' && this.isPlaying && !this.userMuted) {
+      this.userMuted = true;
+      this.fadeOutMaster(fadeOutSeconds);
+      return false;
+    }
+
+    this.userMuted = false;
+    const loadPromise = this.loaded ? null : this.init();
+    this.notifyStateChange();
+
+    if (resumePromise) {
+      try {
+        await resumePromise;
+      } catch (err) {
+        console.warn('[AudioEngine] AudioContext.resume() waiting for gesture:', err);
+      }
+    }
+
+    if (loadPromise) {
+      await loadPromise;
+    }
+
+    if (this.ctx.state === 'running' && this.loaded && !this.userMuted) {
       if (!this.isPlaying) {
         this.fadeInMaster(fadeInSeconds);
       }
       return true;
     }
 
+    this.notifyStateChange();
     return false;
   }
 

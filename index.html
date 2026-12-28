@@ -11,8 +11,45 @@
       background: #1a2124; color: #e8eded;
       font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
     }
-    #canvas-container { position: fixed; inset: 0; cursor: grab; }
+    #canvas-container { position: fixed; inset: 0; cursor: grab; touch-action: none; }
     #canvas-container:active { cursor: grabbing; }
+
+    /* Unobtrusive tap-to-enable audio prompt for mobile / autoplay-restricted browsers */
+    .audio-prompt {
+      position: fixed;
+      top: max(18px, env(safe-area-inset-top));
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 20;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      min-height: 44px;
+      padding: 10px 18px;
+      border-radius: 999px;
+      background: rgba(18, 24, 27, 0.72);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(126, 181, 184, 0.45);
+      color: #eef3f3;
+      font-size: 13px;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+      transition: opacity 0.35s ease, transform 0.35s ease, background 0.2s ease;
+    }
+    .audio-prompt.is-hidden {
+      opacity: 0;
+      transform: translate(-50%, -8px);
+      pointer-events: none;
+    }
+    .audio-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #7eb5b8;
+      box-shadow: 0 0 8px rgba(126, 181, 184, 0.75);
+      flex-shrink: 0;
+    }
 
     /* Minimal HUD */
     .hud {
@@ -30,6 +67,7 @@
       padding: 14px 18px;
       display: flex; flex-direction: column; gap: 10px;
       min-width: 240px;
+      max-width: calc(100vw - 40px);
     }
     .row {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -44,10 +82,17 @@
     button {
       background: rgba(255, 255, 255, 0.1); color: #eef3f3;
       border: 1px solid rgba(255, 255, 255, 0.18);
-      border-radius: 8px; padding: 7px 12px; font-size: 12px;
-      cursor: pointer; transition: background 0.2s;
+      border-radius: 8px; padding: 8px 13px; min-height: 36px; font-size: 12px;
+      cursor: pointer; transition: background 0.2s, border-color 0.2s;
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      -webkit-user-select: none;
     }
-    button:hover { background: rgba(255, 255, 255, 0.2); }
+    @media (hover: hover) and (pointer: fine) {
+      button:hover { background: rgba(255, 255, 255, 0.2); }
+    }
+    button:active { background: rgba(255, 255, 255, 0.24); }
     button.active { background: rgba(126, 181, 184, 0.35); border-color: #7eb5b8; }
   </style>
 
@@ -61,6 +106,11 @@
 </head>
 <body>
   <div id="canvas-container"></div>
+
+  <button id="audio-prompt" class="audio-prompt" type="button" aria-live="polite">
+    <span class="audio-dot" aria-hidden="true"></span>
+    <span id="audio-prompt-label">Tap anywhere to enable sound</span>
+  </button>
 
   <div class="hud">
     <!-- Atmosphere Controls -->
@@ -79,7 +129,11 @@
       </div>
       <div class="row">
         <span>Auto-Drift</span>
-        <button id="toggle-drift" class="active">On</button>
+        <button id="toggle-drift" type="button" class="active">On</button>
+      </div>
+      <div class="row">
+        <span>Sound</span>
+        <button id="toggle-audio" type="button" aria-pressed="false">Tap to enable</button>
       </div>
       <div class="status-note">Drag or ←/→ (A/D) pan · ↑/↓ (W/S) zoom</div>
     </div>
